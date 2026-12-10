@@ -352,36 +352,95 @@ export enum Technology {
 Other internal apps report employee events to LeoHR, and LeoHR sends the email for the event.
 Auth: the `Integrations` policy (scope `leohr.integrations`). Slice: `Features/Notifications/`.
 
+The English app (`leo-english-blazor`) has no email code of its own: it calls this endpoint after its own save, and
+LeoHR sends every English email from a template HR can edit. A new English email is a new `EmployeeEventType` and
+template in LeoHR, not code in the English app. The English app calls once, with no retry: if LeoHR is down, that
+email is lost.
+
 ```json
 {
   "eventType": "EnglishLevelChanged",
   "employeeId": "<Employee API id>",
   "eventDescription": "English level changed from B1 to B2",
-  "parameters": { "currentLevel": "B2", "previousLevel": "B1", "strengths": "Fluency\nVocabulary", "improvementAreas": "Grammar" }
+  "parameters": { "currentLevel": "B2", "previousLevel": "B1", "strengths": "Fluency\nVocabulary", "improvementAreas": "Grammar", "teacherId": "<Employee API id>" }
 }
 ```
 
-Returns `202 Accepted` with no body. A repeated call sends a repeated email (no deduplication). It fails with
-`404` for an unknown employee, and with `400` when a required parameter is missing or longer than 4000 characters.
-If the email can't be sent (the template is missing, or SMTP is down) it returns `400` with a generic message and logs an error.
+Returns `202 Accepted` with no body. A repeated call sends a repeated email (no deduplication). It fails with:
+
+- `404` for an unknown employee;
+- `400` when a required parameter is missing or longer than 4000 characters, or when the email can't be sent
+  (template missing, no To recipient found) — a generic message, the reason goes to the error log;
+- `503` when the mail server is unavailable.
 
 Supported `eventType` values (also visible in the OpenAPI document):
 
-| `eventType` | Email | Recipients | `parameters` |
-|---|---|---|---|
-| `EnglishLevelChanged` with `parameters` | `english_level_changed` (HTML) | To: the employee, CC: their HR manager | `currentLevel` (required), `previousLevel`, `strengths`, `improvementAreas` |
-| `EnglishLevelChanged` without `parameters` | `employee_event` | The employee's HR manager | — |
-| `EnglishGroupAssigned` | `english_group_assigned` (HTML) | The employee only | `groupName`, `schedule`, `sessionsPerWeek` (all required) |
+| `eventType` | Email (HTML) | `parameters` |
+|---|---|---|
+| `EnglishLevelChanged` | `english_level_changed` | `currentLevel` (required), `previousLevel`, `strengths`, `improvementAreas`, `teacherId` |
+| `EnglishGroupAssigned` | `english_group_assigned` | `groupName`, `schedule`, `sessionsPerWeek` (all required), `teacherId` |
 
+- Recipients are set per template (`to_recipients` / `cc_recipients` in `email_templates`) and HR can change them.
+  Seeded: `english_level_changed` To the employee, CC their HR manager; `english_group_assigned` To the employee.
+- Managers are resolved by Employee API id (`HrManagerId`, `ManagerId`), never by name. A role that can't be resolved
+  is dropped with a warning; if no To recipient is left, the call fails with `400`.
+- `teacherId` (optional) is the teacher's Employee API id: the teacher becomes the sender and can be a recipient
+  (role `EnglishTeacher`). An unknown teacher is skipped with a warning; the group email then says `TBD`.
 - `{employeeName}` comes from the Employee API, not from the caller. Every parameter value is HTML-encoded.
-- `strengths` and `improvementAreas` are lists, one item per line (`\n`); LeoHR renders each as a `<ul>`. An empty level shows as `-`.
-- When the HR manager of an `EnglishLevelChanged` employee is missing, has no email, or matches several active employees
-  by name, the email goes to the employee without CC and a warning is logged.
-- The generic `employee_event` email (parameters `{employeeName}`, `{eventType}`, `{eventDescription}`) fails with `400`
-  when the employee has no HR manager, the HR manager's email isn't found, or the name matches several active employees.
+- `strengths` and `improvementAreas` are lists, one item per line (`\n`); LeoHR renders each as a `<ul>`. An empty
+  or missing level shows as `-`.
+- If someone says an email never came, look for the error log of the send by the employee id
+  (`Employee event {EventType} for employee {EmployeeId} could not be emailed`).
 
-All templates live in `email_templates` and HR can edit them. To add an event type, add a value to `EmployeeEventType` and
-a row to the table above; it uses the generic `employee_event` email unless `NotificationsService` gives it its own.
+All templates live in `email_templates` and HR can edit them. To add an event type, add a value to `EmployeeEventType`
+and a row to the table above. A type without its own branch in `NotificationsService` falls back to the generic
+`employee_event` email (To: the HR manager; parameters `{employeeName}`, `{eventType}`, `{eventDescription}`).
+
+---
+
+## Employee API client (`Shared/Employees/`)
+
+`IEmployeeApiClient.GetAllAsync` returns the whole employee list (former employees included); `GetByIdAsync`
+reads from the same list. How it is cached depends on the `EmployeeDataCache` feature flag:
+
+| | Flag on (Production, `appsettings.json`) | Flag off (Test, Development) |
+|---|---|---|
+| List | `IMemoryCache`, key `employee-api:all`, lifetime `EmployeeApi:CacheExpirationMinutes` (default 60) | fetched once per request (the client is scoped) |
+| Refresh | `EmployeeCacheRefresher` replaces it every half lifetime, so requests don't wait on a cold fetch; a static semaphore stops concurrent refreshes | — |
+| Employee API down | the last good list (`employee-api:all:stale`, kept **12 hours**) is served with a warning in the log | every request fails |
+
+- With no list at all, `GetAllAsync` throws to the caller, but `GetByIdAsync` logs a warning and returns `null`:
+  an unreachable API looks the same as an unknown id.
+- Calling `GetAllAsync` several times in one request is cheap: don't pass an already fetched list through services
+  just to save a call.
+- `OnboardingFlowData` catches a directory failure and shows flows without warnings.
+- So on Production an outage of up to ~12 hours after the last good fetch doesn't reach users; on Test it shows
+  at once.
+
+### `IEmployeeLookup`: who is included
+
+Slices read employees through `IEmployeeLookup` (`Shared/Employees/EmployeeLookup.cs`), which wraps the client:
+
+| Method | Returns |
+|---|---|
+| `GetByIdAsync`, `GetByIdsAsync`, `GetAllActiveAsync`, `SearchIdsByNameAsync`, `GetByCompanyIdAsync` | **active employees only** — a leaver is `null` / left out |
+| `GetNamesByIdsAsync`, `GetActiveFlagsByIdAsync` | **everyone**, former employees included, so names in history still resolve |
+
+Don't confuse `IEmployeeLookup.GetByIdAsync` (active only) with `IEmployeeApiClient.GetByIdAsync` (leavers too).
+
+### Email recipients: managers by id
+
+The Employee API returns `managerId` and `hrManagerId` (`EmployeeJson` → `ApiEmployee` → `EmployeeRef`). It matches
+the manager's name to an employee itself and leaves the id empty when the name is ambiguous. LeoHR never matches
+managers by name (IPR-4126); names are kept only for display, filters and the promotion's `HrManager` snapshot.
+
+- `EmailService` resolves the HR manager and the project manager (and their managers) with
+  `IEmployeeLookup.GetByIdAsync`, so a manager who has left is **not** emailed.
+- No id, or no active person for it → that role is dropped with a warning
+  (`Email {TemplateId} for employee {EmployeeId} is sent without {Role}: no active person found`).
+  If no To recipient is left, the send fails with `400`.
+- Known gap, accepted: a renamed manager gets no id, because the HR spreadsheet behind the Employee API keeps the
+  old name.
 
 ---
 
@@ -428,9 +487,27 @@ If/when validation becomes too complex for attributes, we'll consider FluentVali
 
 ## 11. Error handling
 
-- Throw domain-meaningful exceptions (`NotFoundException`, `FeatureDisabledException`, etc.).
-- A global exception middleware (in `Shared/`) translates them to proper HTTP responses.
-- Services return plain result types or `bool` for found/not-found flags — controllers decide the HTTP shape.
+We use the **FluentResults** Results pattern, not exceptions:
+
+- Services return `Result` / `Result<T>` and fail with `Result.Fail(new XxxError(...))`.
+- Controllers call `.ToActionResult()` (`Shared/Extensions/ResultExtensions.cs`), which picks the status code and
+  builds the `ErrorResponse` body.
+- Throw only for states that can't happen (a broken invariant), never for an expected business failure.
+
+Error types live in `Shared/Results/Errors/`. The status code comes from the first error:
+
+| Error | Status | Use for |
+|---|---|---|
+| `NotFoundError` | 404 | the requested resource doesn't exist |
+| `ForbiddenError` | 403 | the user may not do this |
+| `DuplicateResourceError` | 409 | the resource already exists (body has `errorCode: DUPLICATE_RESOURCE`) |
+| `ServiceUnavailableError` | 503 | an external dependency is down |
+| `BusinessRuleError` (and anything else) | 400 | any other broken business rule |
+
+**409 is only for duplicates**, on every endpoint. Rules that sound like duplicates but aren't a duplicate
+resource (`OverallActiveSubmittedOnce`, `AlreadyCompletedInLevel`) stay `BusinessRuleError` / 400. Don't add a
+separate conflict or in-use error class: IPR-4026 added `ConflictError` for one endpoint, so the same kind of
+error got different codes on different endpoints, and IPR-4040 removed it.
 
 ---
 
